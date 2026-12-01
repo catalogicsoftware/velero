@@ -599,4 +599,3 @@ def signAndAttestSbom(Map args = [:]) {
     }
     archiveArtifacts artifacts: sbomFile, allowEmptyArchive: false
 }
-
