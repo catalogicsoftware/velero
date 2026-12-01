@@ -12,6 +12,11 @@ properties([
             description: "Build and push assembled cloudcasa-backup-helper image"
         ),
         booleanParam(
+            name: "SCAN_VELERO_IMAGE",
+            defaultValue: true,
+            description: "Scan the built velero image with the Datadog security CLI and archive the report"
+        ),
+        booleanParam(
             name: "UPDATE_PLUGINS_INI_VELERO_TAG",
             defaultValue: true,
             description: "After a successful build, commit the new velero image tag to [velero] in plugins.ini"
@@ -156,6 +161,27 @@ node("cloudcasa-build") {
                     """
                 }
             }
+        }
+    }
+
+    // Scan the velero image with the shared CloudCasa toolbox (Datadog scan + report upload to Nexus).
+    // buildx pushed it straight to the registry, so forcePull is needed. A scan problem must not fail a
+    // release build, so it only marks the stage UNSTABLE.
+    stage("Scan velero image (Datadog)") {
+        if (buildVelero && (params.SCAN_VELERO_IMAGE ?: false)) {
+            catchError(buildResult: "SUCCESS", stageResult: "UNSTABLE") {
+                def toolbox = loadCloudcasaToolbox()
+                toolbox.scanImagesWithDatadog(
+                    changedComponents: ["velero"],
+                    componentsSettings: [velero: [dockerImageName: "velero", directory: "."]],
+                    constants: load("jenkins_constants.groovy"),
+                    dockerTag: veleroTag,
+                    forcePull: true,
+                    postPRComment: false
+                )
+            }
+        } else {
+            echo "Skipping velero image scan"
         }
     }
 
@@ -598,4 +624,25 @@ def signAndAttestSbom(Map args = [:]) {
         }
     }
     archiveArtifacts artifacts: sbomFile, allowEmptyArchive: false
+}
+
+// jenkins_toolbox.groovy and jenkins_constants.groovy live only in the cloudcasa repo. Fetch just those two
+// files (shallow + sparse) into the workspace root, where the toolbox's own load('jenkins_constants.groovy')
+// expects them, and return the loaded toolbox.
+def loadCloudcasaToolbox(String branch = "master") {
+    withCredentials([usernamePassword(
+        credentialsId: 'github-access-token',
+        usernameVariable: 'GIT_USER',
+        passwordVariable: 'GIT_PASS'
+    )]) {
+        sh """
+            set -eu
+            rm -rf cloudcasa-toolbox
+            git clone --quiet --depth 1 --branch ${branch} --filter=blob:none --sparse \
+                https://\${GIT_USER}:\${GIT_PASS}@github.com/catalogicsoftware/cloudcasa.git cloudcasa-toolbox
+            git -C cloudcasa-toolbox sparse-checkout set --no-cone /jenkins_toolbox.groovy /jenkins_constants.groovy
+            cp cloudcasa-toolbox/jenkins_toolbox.groovy cloudcasa-toolbox/jenkins_constants.groovy .
+        """
+    }
+    return load("jenkins_toolbox.groovy")
 }
