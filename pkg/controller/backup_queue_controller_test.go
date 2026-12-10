@@ -25,9 +25,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	//metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlClient "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -320,4 +323,60 @@ func TestBackupQueueReconcilerTrackerRolledBackWhenPatchFails(t *testing.T) {
 
 	assert.Equal(t, 0, backupTracker.RunningCount(),
 		"tracker entry must be rolled back when the ReadyToStart patch fails")
+}
+
+// TestBackupQueueReconcilerFailsABackupThatCannotBeQueued verifies that a backup whose
+// Queued status the API server rejects as invalid, as an out-of-date Backup CRD does,
+// fails at once with the API server's message, and that other patch errors are retried.
+func TestBackupQueueReconcilerFailsABackupThatCannotBeQueued(t *testing.T) {
+	invalid := apierrors.NewInvalid(schema.GroupKind{Group: "velero.io", Kind: "Backup"}, "backup-11",
+		field.ErrorList{field.NotSupported(field.NewPath("status", "phase"), "Queued", []string{"New", "FailedValidation"})})
+	tests := []struct {
+		name        string
+		patchErr    error
+		expectError bool
+		expectPhase velerov1api.BackupPhase
+	}{
+		{"an invalid Queued status fails the backup", invalid, false, velerov1api.BackupPhaseFailedValidation},
+		{"another error is retried", errors.New("simulated patch failure"), true, velerov1api.BackupPhaseNew},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, velerov1api.AddToScheme(scheme))
+
+			backup := builder.ForBackup(velerov1api.DefaultNamespace, "backup-11").Phase(velerov1api.BackupPhaseNew).Result()
+			fakeClient := velerotest.NewFakeControllerRuntimeClientBuilder(t).
+				WithRuntimeObjects(backup).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, c ctrlClient.WithWatch, obj ctrlClient.Object, patch ctrlClient.Patch, opts ...ctrlClient.PatchOption) error {
+						if b, ok := obj.(*velerov1api.Backup); ok && b.Status.Phase == velerov1api.BackupPhaseQueued {
+							return test.patchErr
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
+
+			log := logrus.New().WithField("controller", "backup-queue-test")
+			r := NewBackupQueueReconciler(fakeClient, scheme, log, 1, NewBackupTracker())
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: backup.Namespace, Name: backup.Name}}
+			_, err := r.Reconcile(t.Context(), req)
+			if test.expectError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			got := &velerov1api.Backup{}
+			require.NoError(t, fakeClient.Get(t.Context(), req.NamespacedName, got))
+			assert.Equal(t, test.expectPhase, got.Status.Phase)
+			if test.expectPhase == velerov1api.BackupPhaseFailedValidation {
+				require.Len(t, got.Status.ValidationErrors, 1)
+				assert.Contains(t, got.Status.ValidationErrors[0], `Unsupported value: "Queued"`)
+			} else {
+				assert.Empty(t, got.Status.ValidationErrors)
+			}
+		})
+	}
 }
