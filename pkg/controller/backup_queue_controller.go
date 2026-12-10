@@ -18,12 +18,14 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
 	corev1api "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -236,6 +238,20 @@ func (r *backupQueueReconciler) findQueuedBackupsToRequeue(ctx context.Context, 
 	return requests
 }
 
+// failValidation fails a backup that the API server will not let move to Queued, for example
+// because the Backup CRD in the cluster does not know that phase. A retry would fail the same way.
+func (r *backupQueueReconciler) failValidation(log logrus.FieldLogger, original *velerov1api.Backup, queueErr error) error {
+	log.WithError(queueErr).Error("The API server rejected the Queued status, failing the backup")
+	failed := original.DeepCopy()
+	failed.Status.Phase = velerov1api.BackupPhaseFailedValidation
+	failed.Status.ValidationErrors = append(failed.Status.ValidationErrors, fmt.Sprintf(
+		"the backup cannot be queued, the Backup CRD in the cluster may be out of date: %v", queueErr))
+	if err := kube.PatchResource(original, failed, r.Client); err != nil {
+		return errors.Wrapf(err, "error updating Backup status to %s", failed.Status.Phase)
+	}
+	return nil
+}
+
 // Reconcile reconciles a Backup object
 func (r *backupQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.logger.WithField("backup", req.NamespacedName.String())
@@ -264,6 +280,9 @@ func (r *backupQueueReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		backup.Status.QueuePosition = maxQueuePosition + 1
 		log.Infof("Queueing backup %v, queue position %v", backup.Name, backup.Status.QueuePosition)
 		if err := kube.PatchResource(original, backup, r.Client); err != nil {
+			if apierrors.IsInvalid(err) {
+				return ctrl.Result{}, r.failValidation(log, original, err)
+			}
 			return ctrl.Result{}, errors.Wrapf(err, "error updating Backup status to %s", backup.Status.Phase)
 		}
 	case velerov1api.BackupPhaseQueued:
