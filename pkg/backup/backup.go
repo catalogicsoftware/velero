@@ -65,6 +65,7 @@ import (
 	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
 	"github.com/vmware-tanzu/velero/pkg/util/collections"
 	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	kubevirtutil "github.com/vmware-tanzu/velero/pkg/util/kubevirt"
 )
 
 // BackupVersion is the current backup major version for Velero.
@@ -550,6 +551,10 @@ func (kb *kubernetesBackupper) BackupWithResolvers(
 
 	processedPVBs := itemBackupper.podVolumeBackupper.WaitAllPodVolumesProcessed(log)
 	backupRequest.PodVolumeBackups = append(backupRequest.PodVolumeBackups, processedPVBs...)
+
+	// Every item is backed up, so a VM entry still active is one whose disks the PVC action recorded for CBT while the
+	// backup did not include the VM, and no VM item will complete it
+	kubevirtutil.KubeVirtVMCompleteActiveOps(log, backupRequest.Backup, kb.kbClient)
 
 	// do a final update on progress since we may have just added some CRDs and may not have updated
 	// for the last few processed items.

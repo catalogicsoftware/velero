@@ -208,11 +208,23 @@ func GetPluginConfig(jobID string, log logrus.FieldLogger) (*PluginConfig, error
 		log.Info("KubeVirt CBT is enabled; VM disk PVCs will be backed up live")
 	}
 
+	kubevirtOfflineCbtEnabledString := string(configMap.BinaryData["kubevirtOfflineCbtEnabled"])
+	kubevirtOfflineCbtEnabled, err := strconv.ParseBool(kubevirtOfflineCbtEnabledString)
+	if err != nil {
+		log.Error(errors.Wrapf(err, "Failed to parse kubevirtOfflineCbtEnabled value %q from %q",
+			kubevirtOfflineCbtEnabledString, veleroCsiPluginConfigMapName))
+		return nil, err
+	}
+	if kubevirtOfflineCbtEnabled {
+		log.Info("KubeVirt backs up stopped VMs with CBT; their disk PVCs will not be snapshotted")
+	}
+
 	return &PluginConfig{
 		SnapshotWherePossible:       snapshotWherePossible,
 		CsiSnapshotTimeout:          csiSnapshotTimeout,
 		StorageClassBackupMethodMap: storageClassBackupMethodMap,
 		KubevirtCbtEnabled:          kubevirtCbtEnabled,
+		KubevirtOfflineCbtEnabled:   kubevirtOfflineCbtEnabled,
 	}, nil
 }
 
