@@ -1597,7 +1597,7 @@ func (ctx *restoreContext) restoreItemAs(obj *unstructured.Unstructured, groupRe
 				namespace)
 
 			// Log the start of the VM restore
-			kubevirtutil.KubeVirtVMStartOp(ctx.log, obj.GetName(), namespace, ctx.restore, ctx.kbClient)
+			kubevirtutil.KubeVirtVMStartOp(ctx.log, obj.GetName(), namespace, ctx.restore, ctx.kbClient, nil)
 
 			// Save the VM's name and namespace for tracking additional items
 			vmName := obj.GetName()

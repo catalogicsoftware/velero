@@ -671,12 +671,12 @@ func (p *pvcBackupItemAction) shouldSkipSnapshot(pvc *corev1api.PersistentVolume
 	}
 
 	if config.KubevirtCbtEnabled {
-		cbtVmPvcs, err := p.runningCbtVmPvcs(context.TODO(), jobID, pvc.Namespace)
+		cbtVmPvcs, err := p.listCbtVmPvcs(context.TODO(), jobID, pvc.Namespace, config.KubevirtOfflineCbtEnabled)
 		if err != nil {
 			return false, err
 		}
 		if cbtVmPvcs[pvc.Name] {
-			p.log.Infof("Skipping snapshot of PVC %s/%s because it is a running KubeVirt VM disk backed up using CBT",
+			p.log.Infof("Skipping snapshot of PVC %s/%s because it is a KubeVirt VM disk backed up using CBT",
 				pvc.Namespace, pvc.Name)
 			return true, nil
 		}
@@ -750,8 +750,11 @@ func (p *pvcBackupItemAction) shouldSkipSnapshot(pvc *corev1api.PersistentVolume
 	return false, nil
 }
 
-// runningCbtVmPvcs returns the set of PVC names that back a disk of a running KubeVirt VM that has CBT enabled
-func (p *pvcBackupItemAction) runningCbtVmPvcs(ctx context.Context, jobID string, namespace string) (map[string]bool, error) {
+// listCbtVmPvcs returns the set of PVC names that back a disk of a KubeVirt VM that has CBT enabled, of a stopped VM
+// only when offlineCbtEnabled is set
+func (p *pvcBackupItemAction) listCbtVmPvcs(ctx context.Context, jobID string, namespace string,
+	offlineCbtEnabled bool) (map[string]bool, error) {
+
 	p.cbtVmPvcsCacheMutex.Lock()
 	defer p.cbtVmPvcsCacheMutex.Unlock()
 
@@ -772,9 +775,9 @@ func (p *pvcBackupItemAction) runningCbtVmPvcs(ctx context.Context, jobID string
 		p.cbtVmPvcsCache = make(map[string]cbtVmPvcsCacheEntry)
 	}
 
-	pvcSet, err := kubevirtutil.RunningCbtVmPvcs(ctx, p.crClient, namespace)
+	pvcSet, err := kubevirtutil.ListCbtVmPvcs(ctx, p.crClient, namespace, offlineCbtEnabled)
 	if err != nil {
-		return nil, errors.Wrapf(err, "error listing running CBT-enabled KubeVirt VM disks in namespace %s", namespace)
+		return nil, errors.Wrapf(err, "error listing CBT-enabled KubeVirt VM disks in namespace %s", namespace)
 	}
 
 	p.cbtVmPvcsCache[cacheKey] = cbtVmPvcsCacheEntry{

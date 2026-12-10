@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 
+	"github.com/vmware-tanzu/velero/internal/catalogic"
 	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
 	"github.com/vmware-tanzu/velero/pkg/util/results"
 
@@ -45,6 +46,7 @@ type VMStatus struct {
 	Status              string                     `json:"status"` // ACTIVE, COMPLETED, FAILED, PARTIAL
 	AdditionalResources []AdditionalResourceStatus `json:"additionalResources"`
 	Message             string                     `json:"message,omitempty"`
+	CbtPvcs             []string                   `json:"cbtPvcs,omitempty"`
 }
 
 // AdditionalResourceStatus represents the status information for a resource related to the virtual machine.
@@ -68,12 +70,15 @@ func IsKubeVirtVMResource(groupResource schema.GroupResource) bool {
 }
 
 // Helper function to create initial data structure for the ConfigMap
-func createInitialData(jobID, jobType, vmKey string) map[string]interface{} {
+func createInitialData(jobID, jobType, vmKey string, cbtPvcs []string) map[string]interface{} {
+	vmStatus := createVMStatus(vmKey, jobType)
+	vmStatus.CbtPvcs = cbtPvcs
+
 	return map[string]interface{}{
 		"jobID":   jobID,
 		"jobType": jobType,
 		"vms": map[string]VMStatus{
-			vmKey: createVMStatus(vmKey, jobType),
+			vmKey: vmStatus,
 		},
 	}
 }
@@ -187,6 +192,7 @@ func KubeVirtVMStartOp(
 	vmName, vmNamespace string,
 	job interface{}, // Accepts either *velerov1api.Backup or *velerov1api.Restore
 	kubeClient kbClient.Client, // Uses kbClient.Client from itemBackupper
+	cbtPvcs []string, // the VM's disk PVCs left to CBT, none for a restore
 ) {
 	jobID, jobType, jobNamespace, err := extractJobDetails(job)
 	if err != nil {
@@ -200,7 +206,8 @@ func KubeVirtVMStartOp(
 
 	// Create the initial VM status using helper function
 	vmStatus := createVMStatus(vmKey, jobType)
-	initialData := createInitialData(jobID, jobType, vmKey)
+	vmStatus.CbtPvcs = cbtPvcs
+	initialData := createInitialData(jobID, jobType, vmKey, cbtPvcs)
 
 	initialDataJSON, err := json.Marshal(initialData)
 	if err != nil {
@@ -533,8 +540,10 @@ func KubeVirtVMAdditionalResourceOpResult(
 	}
 }
 
-// RunningCbtVmPvcs returns the PVC names of a running, CBT enabled KubeVirt VM
-func RunningCbtVmPvcs(ctx context.Context, kubeClient kbClient.Client, namespace string) (map[string]bool, error) {
+// ListCbtVmPvcs returns the PVC names of the CBT enabled KubeVirt VMs in the namespace, the stopped ones only when
+// offlineCbtEnabled is set
+func ListCbtVmPvcs(ctx context.Context, kubeClient kbClient.Client, namespace string, offlineCbtEnabled bool) (
+	map[string]bool, error) {
 	vmList := &unstructured.UnstructuredList{}
 	vmList.SetGroupVersionKind(schema.GroupVersionKind{
 		Group:   kubeVirtGroup,
@@ -550,36 +559,123 @@ func RunningCbtVmPvcs(ctx context.Context, kubeClient kbClient.Client, namespace
 		return nil, fmt.Errorf("listing KubeVirt VirtualMachines in namespace %s: %w", namespace, err)
 	}
 
+	vmiNameSet := make(map[string]bool)
+	if offlineCbtEnabled {
+		vmiList := &unstructured.UnstructuredList{}
+		vmiList.SetGroupVersionKind(schema.GroupVersionKind{
+			Group:   kubeVirtGroup,
+			Version: "v1",
+			Kind:    "VirtualMachineInstanceList",
+		})
+
+		if err := kubeClient.List(ctx, vmiList, kbClient.InNamespace(namespace)); err != nil {
+			return nil, fmt.Errorf("listing KubeVirt VirtualMachineInstances in namespace %s: %w", namespace, err)
+		}
+
+		for i := range vmiList.Items {
+			vmiNameSet[vmiList.Items[i].GetName()] = true
+		}
+	}
+
 	pvcs := make(map[string]bool)
 	for i := range vmList.Items {
-		if ready, found, _ := unstructured.NestedBool(vmList.Items[i].Object, "status", "ready"); !found || !ready {
+		// A VirtualMachineInstance has the name of its VirtualMachine
+		hasVmi := vmiNameSet[vmList.Items[i].GetName()]
+		if !isCbtVm(vmList.Items[i].Object, offlineCbtEnabled, hasVmi) {
 			continue
 		}
 
-		if cbtState, found, _ := unstructured.NestedString(vmList.Items[i].Object, "status", "changedBlockTracking", "state"); !found || cbtState != "Enabled" {
-			continue
-		}
-
-		volumes, volumesFound, err := unstructured.NestedSlice(vmList.Items[i].Object, "spec", "template", "spec", "volumes")
-		if err != nil || !volumesFound {
-			continue
-		}
-
-		for _, v := range volumes {
-			volume, ok := v.(map[string]interface{})
-			if !ok {
-				continue
-			}
-
-			if name, found, _ := unstructured.NestedString(volume, "dataVolume", "name"); found {
-				pvcs[name] = true
-			}
-
-			if claimName, found, _ := unstructured.NestedString(volume, "persistentVolumeClaim", "claimName"); found {
-				pvcs[claimName] = true
-			}
+		for _, pvcName := range listVmDiskPvcs(vmList.Items[i].Object) {
+			pvcs[pvcName] = true
 		}
 	}
 
 	return pvcs, nil
+}
+
+// listVmDiskPvcs returns the names of the PVCs and DataVolumes a KubeVirt VM uses as disks
+func listVmDiskPvcs(vm map[string]interface{}) []string {
+	volumes, volumesFound, err := unstructured.NestedSlice(vm, "spec", "template", "spec", "volumes")
+	if err != nil || !volumesFound {
+		return nil
+	}
+
+	var pvcNames []string
+	for _, v := range volumes {
+		volume, ok := v.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		if name, found, _ := unstructured.NestedString(volume, "dataVolume", "name"); found {
+			pvcNames = append(pvcNames, name)
+		}
+
+		if claimName, found, _ := unstructured.NestedString(volume, "persistentVolumeClaim", "claimName"); found {
+			pvcNames = append(pvcNames, claimName)
+		}
+	}
+
+	return pvcNames
+}
+
+// ListCbtVmBackupPvcs returns the PVCs of a KubeVirt VM's disks that a backup job copies with CBT instead of
+// snapshotting them, none when it snapshots all of them
+func ListCbtVmBackupPvcs(ctx context.Context, kubeClient kbClient.Client, vm map[string]interface{}, vmName string,
+	vmNamespace string, jobID string, log logrus.FieldLogger) ([]string, error) {
+
+	config, err := catalogic.GetPluginConfig(jobID, log)
+	if err != nil {
+		return nil, err
+	}
+
+	if !config.KubevirtCbtEnabled {
+		return nil, nil
+	}
+
+	var hasVmi bool
+	if config.KubevirtOfflineCbtEnabled {
+		vmi := &unstructured.Unstructured{}
+		vmi.SetGroupVersionKind(schema.GroupVersionKind{
+			Group:   kubeVirtGroup,
+			Version: "v1",
+			Kind:    "VirtualMachineInstance",
+		})
+
+		vmiKey := kbClient.ObjectKey{
+			Name:      vmName, // A VirtualMachineInstance has the name of its VirtualMachine
+			Namespace: vmNamespace,
+		}
+
+		if err := kubeClient.Get(ctx, vmiKey, vmi); err == nil {
+			hasVmi = true
+		} else if apierrors.IsNotFound(err) {
+			log.Infof("KubeVirt VM %s/%s has no VirtualMachineInstance", vmNamespace, vmName)
+		} else {
+			log.Errorf("Failed to get the VirtualMachineInstance of KubeVirt VM %s/%s: %v", vmNamespace, vmName, err)
+			return nil, err
+		}
+	}
+
+	if !isCbtVm(vm, config.KubevirtOfflineCbtEnabled, hasVmi) {
+		return nil, nil
+	}
+
+	return listVmDiskPvcs(vm), nil
+}
+
+// isCbtVm tells whether a KubeVirt VM's disks are backed up with CBT rather than from snapshots
+func isCbtVm(vm map[string]interface{}, offlineCbtEnabled bool, hasVmi bool) bool {
+	if cbtState, found, _ := unstructured.NestedString(vm, "status", "changedBlockTracking", "state"); !found || cbtState != "Enabled" {
+		return false
+	}
+
+	if ready, found, _ := unstructured.NestedBool(vm, "status", "ready"); found && ready {
+		return true
+	}
+
+	// A VM that is not ready counts only with offline CBT and only when it is stopped, with no VirtualMachineInstance.
+	// Not ready is wider than stopped. A VM that is starting, Pending or crash-looping has a VirtualMachineInstance, so
+	// CBT cannot back it up, and its disks are snapshotted instead.
+	return offlineCbtEnabled && !hasVmi
 }

@@ -110,7 +110,15 @@ func (ib *itemBackupper) backupItem(logger logrus.FieldLogger, obj runtime.Unstr
 
 	// Call KubeVirt VM start reporting only if this is a KubeVirt VM resource
 	if isKubeVirtVM {
-		kubevirtutil.KubeVirtVMStartOp(logger, name, namespace, ib.backupRequest.Backup, ib.kbClient)
+		cbtPvcs, err := kubevirtutil.ListCbtVmBackupPvcs(context.Background(), ib.kbClient, obj.UnstructuredContent(),
+			name, namespace, ib.backupRequest.Backup.Name, logger)
+		if err != nil {
+			// The PVC action fails the VM's disks on the same error, so the copy has nothing to back up with CBT
+			logger.Errorf("Failed to decide whether CBT backs up KubeVirt VM %s/%s, recording that it does not: %v",
+				namespace, name, err)
+			cbtPvcs = nil
+		}
+		kubevirtutil.KubeVirtVMStartOp(logger, name, namespace, ib.backupRequest.Backup, ib.kbClient, cbtPvcs)
 	}
 
 	selectedForBackup, files, err := ib.backupItemInternal(logger, obj, groupResource, preferredGVR, mustInclude, finalize)
