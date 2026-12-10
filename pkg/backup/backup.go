@@ -70,6 +70,7 @@ import (
 	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
 	"github.com/vmware-tanzu/velero/pkg/util/collections"
 	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	kubevirtutil "github.com/vmware-tanzu/velero/pkg/util/kubevirt"
 )
 
 // BackupVersion is the current backup major version for Velero.
@@ -715,9 +716,11 @@ func (kb *kubernetesBackupper) BackupWithResolvers(
 	}()
 
 	// Wait for all the ItemBlocks to be processed
+	var areItemBlocksDone bool
 	select {
 	case <-done:
 		log.Info("done processing ItemBlocks")
+		areItemBlocksDone = true
 	case <-responseCtx.Done():
 		log.Info("ItemBlock processing canceled")
 	}
@@ -740,6 +743,12 @@ func (kb *kubernetesBackupper) BackupWithResolvers(
 
 	processedPVBs := itemBackupper.podVolumeBackupper.WaitAllPodVolumesProcessed(log)
 	backupRequest.PodVolumeBackups = append(backupRequest.PodVolumeBackups, processedPVBs...)
+
+	// Once every item is backed up, a VM entry still active is one whose disks the PVC action recorded for CBT while the
+	// backup did not include the VM, and no VM item will complete it
+	if areItemBlocksDone {
+		kubevirtutil.KubeVirtVMCompleteActiveOps(log, backupRequest.Backup, kb.kbClient)
+	}
 
 	// do a final update on progress since we may have just added some CRDs and may not have updated
 	// for the last few processed items.

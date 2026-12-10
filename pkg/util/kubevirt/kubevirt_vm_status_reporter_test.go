@@ -79,7 +79,7 @@ func TestKubeVirtVMBackupProgress(t *testing.T) {
 
 	KubeVirtVMStartOp(log, "vm-a", "ns-1", backup, client)
 	assert.JSONEq(t, `{"jobID":"bk-1","jobType":"Backup","vms":{
-		"ns-1/vm-a":{"vmName":"ns-1/vm-a","status":"ACTIVE","additionalResources":null,"message":"Backup In Progress"}}}`,
+		"ns-1/vm-a":{"vmName":"ns-1/vm-a","status":"ACTIVE","message":"Backup In Progress"}}}`,
 		vmStatusData(t, client, "cloudcasa-io", "bk-1-cc-vm-progress", "bk-1"))
 
 	KubeVirtVMStartOp(log, "vm-b", "ns-1", backup, client)
@@ -109,7 +109,7 @@ func TestKubeVirtVMRestoreProgress(t *testing.T) {
 	KubeVirtVMOpResult(log, kubeVirtVMGroupResource, "vm-a", "target-ns", restore, true, nil, client)
 
 	assert.JSONEq(t, `{"jobID":"rs-1","jobType":"Restore","vms":{
-		"target-ns/vm-a":{"vmName":"target-ns/vm-a","status":"COMPLETED","additionalResources":null,
+		"target-ns/vm-a":{"vmName":"target-ns/vm-a","status":"COMPLETED",
 			"message":"Restore completed successfully"}}}`,
 		vmStatusData(t, client, "cloudcasa-io", "rs-1-cc-vm-progress", "rs-1"))
 }
@@ -131,7 +131,7 @@ func TestKubeVirtVMResultsNeedAStartedVM(t *testing.T) {
 	KubeVirtVMOpResult(log, kubeVirtVMGroupResource, "vm-b", "ns-1", backup, true, nil, client)
 	KubeVirtVMAdditionalResourceOpResult(log, pvcs, "vm-b", "ns-1", "disk-b", "ns-1", backup, true, nil, client)
 	assert.JSONEq(t, `{"jobID":"bk-1","jobType":"Backup","vms":{
-		"ns-1/vm-a":{"vmName":"ns-1/vm-a","status":"ACTIVE","additionalResources":null,"message":"Backup In Progress"}}}`,
+		"ns-1/vm-a":{"vmName":"ns-1/vm-a","status":"ACTIVE","message":"Backup In Progress"}}}`,
 		vmStatusData(t, client, "cloudcasa-io", "bk-1-cc-vm-progress", "bk-1"))
 
 	// Only a Backup or a Restore has a progress ConfigMap.
@@ -224,7 +224,7 @@ func pvcVolume(claimName string) any {
 	return map[string]any{"name": claimName, "persistentVolumeClaim": map[string]any{"claimName": claimName}}
 }
 
-func TestRunningCbtVmPvcs(t *testing.T) {
+func TestListCbtVmPvcs(t *testing.T) {
 	cbtRunning := map[string]any{"ready": true, "changedBlockTracking": map[string]any{"state": "Enabled"}}
 	client := fake.NewClientBuilder().WithObjects(
 		virtualMachine("ns-1", "vm-cbt", cbtRunning,
@@ -242,16 +242,17 @@ func TestRunningCbtVmPvcs(t *testing.T) {
 		virtualMachine("ns-2", "vm-other-namespace", cbtRunning, pvcVolume("other-pvc")),
 	).Build()
 
-	pvcs, err := RunningCbtVmPvcs(context.Background(), client, "ns-1")
+	log := velerotest.NewLogger()
+	pvcs, err := ListCbtVmPvcs(context.Background(), log, client, "ns-1", false)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]bool{"root-dv": true, "data-pvc": true}, pvcs)
+	assert.Equal(t, map[string]string{"root-dv": "vm-cbt", "data-pvc": "vm-cbt"}, pvcs)
 
-	pvcs, err = RunningCbtVmPvcs(context.Background(), client, "ns-3")
+	pvcs, err = ListCbtVmPvcs(context.Background(), log, client, "ns-3", false)
 	require.NoError(t, err)
 	assert.Empty(t, pvcs)
 }
 
-func TestRunningCbtVmPvcsListErrors(t *testing.T) {
+func TestListCbtVmPvcsListErrors(t *testing.T) {
 	failingList := func(listErr error) kbClient.Client {
 		return fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 			List: func(context.Context, kbClient.WithWatch, kbClient.ObjectList, ...kbClient.ListOption) error {
@@ -261,17 +262,18 @@ func TestRunningCbtVmPvcsListErrors(t *testing.T) {
 	}
 
 	// No KubeVirt in the cluster: no VM disks.
+	log := velerotest.NewLogger()
 	noKind := &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "kubevirt.io", Kind: "VirtualMachine"}}
-	pvcs, err := RunningCbtVmPvcs(context.Background(), failingList(noKind), "ns-1")
+	pvcs, err := ListCbtVmPvcs(context.Background(), log, failingList(noKind), "ns-1", false)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]bool{}, pvcs)
+	assert.Equal(t, map[string]string{}, pvcs)
 
 	notFound := apierrors.NewNotFound(schema.GroupResource{Group: "kubevirt.io", Resource: "virtualmachines"}, "")
-	pvcs, err = RunningCbtVmPvcs(context.Background(), failingList(notFound), "ns-1")
+	pvcs, err = ListCbtVmPvcs(context.Background(), log, failingList(notFound), "ns-1", false)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]bool{}, pvcs)
+	assert.Equal(t, map[string]string{}, pvcs)
 
-	pvcs, err = RunningCbtVmPvcs(context.Background(), failingList(errors.New("connection refused")), "ns-1")
+	pvcs, err = ListCbtVmPvcs(context.Background(), log, failingList(errors.New("connection refused")), "ns-1", false)
 	require.EqualError(t, err, "listing KubeVirt VirtualMachines in namespace ns-1: connection refused")
 	assert.Nil(t, pvcs)
 }

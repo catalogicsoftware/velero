@@ -62,6 +62,7 @@ type VMStatus struct {
 	Status              string                     `json:"status"` // ACTIVE, COMPLETED, FAILED, PARTIAL
 	AdditionalResources []AdditionalResourceStatus `json:"additionalResources"`
 	Message             string                     `json:"message,omitempty"`
+	CbtPvcs             []string                   `json:"cbtPvcs,omitempty"`
 }
 
 // AdditionalResourceStatus represents the status information for a resource related to the virtual machine.
@@ -82,59 +83,6 @@ type ItemKey struct {
 // IsKubeVirtVMResource checks if a provided GroupResource matches the KubeVirt VM GroupResource.
 func IsKubeVirtVMResource(groupResource schema.GroupResource) bool {
 	return groupResource == kubeVirtVMGroupResource
-}
-
-// Helper function to create initial data structure for the ConfigMap
-func createInitialData(jobID, jobType, vmKey string) map[string]interface{} {
-	return map[string]interface{}{
-		"jobID":   jobID,
-		"jobType": jobType,
-		"vms": map[string]VMStatus{
-			vmKey: createVMStatus(vmKey, jobType),
-		},
-	}
-}
-
-// Helper function to create a VMStatus with optional status, message, and additional resources
-// Parameters: VM Key[MANDATORY], jobtype[MANDATORY], OPTIONAL [STATUS, Message, Slice of additionalResources]
-// Example: createVMStatus("my-vm", "Backup", "PARTIAL", "Backup Partially Completed", additionalResources)
-func createVMStatus(vmKey string, jobType string, opts ...interface{}) VMStatus {
-	defaultStatus := "ACTIVE"
-	defaultMessage := fmt.Sprintf("%s In Progress", jobType)
-
-	status := defaultStatus
-	message := defaultMessage
-	var additionalResources []AdditionalResourceStatus
-	additionalResourcesProvided := false
-
-	// Handle optional parameters based on type and index
-	for i, opt := range opts {
-		switch v := opt.(type) {
-		case string:
-			if i == 0 && v != "" {
-				status = v
-			} else if i == 1 && v != "" {
-				message = v
-			}
-		case []AdditionalResourceStatus:
-			additionalResources = v
-			additionalResourcesProvided = true
-		}
-	}
-
-	// Create VMStatus object
-	vmStatus := VMStatus{
-		VMName:  vmKey,
-		Status:  status,
-		Message: message,
-	}
-
-	// Set AdditionalResources only if provided
-	if additionalResourcesProvided {
-		vmStatus.AdditionalResources = additionalResources
-	}
-
-	return vmStatus
 }
 
 // printConfigMapData logs the Data section of the ConfigMap in JSON format
@@ -205,108 +153,172 @@ func KubeVirtVMStartOp(
 	job interface{}, // Accepts either *velerov1api.Backup or *velerov1api.Restore
 	kubeClient kbClient.Client, // Uses kbClient.Client from itemBackupper
 ) {
+	vmKey := fmt.Sprintf("%s/%s", vmNamespace, vmName)
+
+	// The PVC action may have created the VM's entry already, so its status is set without replacing the entry
+	err := updateVMEntry(log, kubeClient, job, vmKey, func(vmEntry map[string]any, jobType string) {
+		vmEntry["status"] = "ACTIVE"
+		vmEntry["message"] = fmt.Sprintf("%s In Progress", jobType)
+	})
+	if err != nil {
+		log.Errorf("Error creating/updating the progress ConfigMap for VM %s: %v", vmKey, err)
+	}
+}
+
+// KubeVirtVMCbtPvcOp records on a KubeVirt VM's progress entry a disk PVC whose snapshot the backup skips for CBT
+func KubeVirtVMCbtPvcOp(log logrus.FieldLogger, vmName string, vmNamespace string, pvcName string, job any,
+	kubeClient kbClient.Client) error {
+
+	vmKey := fmt.Sprintf("%s/%s", vmNamespace, vmName)
+	err := updateVMEntry(log, kubeClient, job, vmKey, func(vmEntry map[string]any, jobType string) {
+		cbtPvcs, _ := vmEntry["cbtPvcs"].([]any)
+		for _, cbtPvc := range cbtPvcs {
+			if cbtPvc == pvcName {
+				return
+			}
+		}
+		vmEntry["cbtPvcs"] = append(cbtPvcs, pvcName)
+	})
+	if err != nil {
+		log.Errorf("Error recording CBT PVC %s/%s of VM %s in the progress ConfigMap: %v", vmNamespace, pvcName, vmKey, err)
+		return err
+	}
+
+	return nil
+}
+
+// KubeVirtVMCompleteActiveOps sets the progress entries still ACTIVE to PARTIAL, with a message that the job holds the
+// VM's disks but not the VM
+func KubeVirtVMCompleteActiveOps(log logrus.FieldLogger, job any, kubeClient kbClient.Client) {
+	err := updateVMEntries(log, kubeClient, job, func(vmEntries map[string]any, jobType string) bool {
+		var isChanged bool
+		for _, vmEntryValue := range vmEntries {
+			vmEntry, ok := vmEntryValue.(map[string]any)
+			if !ok || vmEntry["status"] != "ACTIVE" {
+				continue
+			}
+
+			vmEntry["status"] = "PARTIAL"
+			vmEntry["message"] = fmt.Sprintf("%s includes the VM's disks but not the VM", jobType)
+			isChanged = true
+		}
+		return isChanged
+	})
+	if err != nil {
+		log.Errorf("Error completing the VM entries still active in the progress ConfigMap: %v", err)
+	}
+}
+
+// updateVMEntry applies change to a VM's entry in the job's progress ConfigMap, creating the ConfigMap and the entry
+// when missing
+func updateVMEntry(log logrus.FieldLogger, kubeClient kbClient.Client, job any, vmKey string,
+	change func(vmEntry map[string]any, jobType string)) error {
+
+	return updateVMEntries(log, kubeClient, job, func(vmEntries map[string]any, jobType string) bool {
+		vmEntry, ok := vmEntries[vmKey].(map[string]any)
+		if !ok {
+			vmEntry = map[string]any{
+				"vmName":  vmKey,
+				"status":  "ACTIVE",
+				"message": fmt.Sprintf("%s In Progress", jobType),
+			}
+			vmEntries[vmKey] = vmEntry
+		}
+		change(vmEntry, jobType)
+		return true
+	})
+}
+
+// updateVMEntries applies change to the VM entries in the job's progress ConfigMap, and writes the ConfigMap, creating
+// it when missing, only when change reports it changed something
+// It retries when another writer changed or created the ConfigMap in the meantime
+func updateVMEntries(log logrus.FieldLogger, kubeClient kbClient.Client, job any,
+	change func(vmEntries map[string]any, jobType string) (isChanged bool)) error {
+
 	jobID, jobType, jobNamespace, err := extractJobDetails(job)
 	if err != nil {
 		log.Error(err)
-		return
+		return err
 	}
 
-	configMapName := fmt.Sprintf("%s-%s", jobID, vmProgressSuffix)
-	configMapNamespace := jobNamespace
-	vmKey := fmt.Sprintf("%s/%s", vmNamespace, vmName)
-
-	// Create the initial VM status using helper function
-	vmStatus := createVMStatus(vmKey, jobType)
-	initialData := createInitialData(jobID, jobType, vmKey)
-
-	initialDataJSON, err := json.Marshal(initialData)
-	if err != nil {
-		log.Errorf("Failed to marshal initial data for ConfigMap %s: %v", configMapName, err)
-		return
+	configMapKey := kbClient.ObjectKey{
+		Name:      fmt.Sprintf("%s-%s", jobID, vmProgressSuffix),
+		Namespace: jobNamespace,
 	}
 
-	// Retry loop to create or update the ConfigMap, handling conflicts with exponential backoff
 	var retryReason error
 	err = wait.ExponentialBackoff(wait.Backoff{
-		Steps:    5,
+		Steps:    10,
 		Duration: configMapRetryInterval,
 		Factor:   1.5,
 		Jitter:   0.1,
 	}, func() (bool, error) {
 		configMap := &corev1.ConfigMap{}
-		if err := kubeClient.Get(context.TODO(), kbClient.ObjectKey{Name: configMapName, Namespace: configMapNamespace}, configMap); err != nil {
+		var isNewConfigMap bool
+		if err := kubeClient.Get(context.Background(), configMapKey, configMap); err != nil {
 			if apierrors.IsNotFound(err) {
-				// ConfigMap does not exist, so create it with initial data
-				newConfigMap := &corev1.ConfigMap{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      configMapName,
-						Namespace: configMapNamespace,
-						Labels: map[string]string{
-							"cc-job-id": jobID,
-						},
-					},
-					Data: map[string]string{
-						"vmStatusData": string(initialDataJSON),
+				isNewConfigMap = true
+				configMap.ObjectMeta = metav1.ObjectMeta{
+					Name:      configMapKey.Name,
+					Namespace: configMapKey.Namespace,
+					Labels: map[string]string{
+						"cc-job-id": jobID,
 					},
 				}
-				if err := kubeClient.Create(context.TODO(), newConfigMap); err != nil {
-					if apierrors.IsAlreadyExists(err) {
-						// The read came from a cache that has not seen the ConfigMap yet.
-						log.Infof("ConfigMap %s already exists, retrying", configMapName)
-						retryReason = err
-						return false, nil
-					}
-					log.Warnf("Failed to create ConfigMap %s: %v", configMapName, err)
-					return false, err
-				}
-				log.Infof("Created ConfigMap %s for KubeVirt VM %s status", configMapName, jobType)
-				printConfigMapData(log, newConfigMap)
-				return true, nil
-			}
-			log.Warnf("Error retrieving ConfigMap %s: %v", configMapName, err)
-			return false, err
-		}
-
-		// ConfigMap exists, attempt to update it with the latest VM status
-		existingData, ok := configMap.Data["vmStatusData"]
-		if !ok {
-			log.Warnf("ConfigMap %s missing expected 'vmStatusData' key, reinitializing", configMapName)
-			configMap.Data["vmStatusData"] = string(initialDataJSON)
-		} else {
-			// Parse existing VM data, checking for errors
-			var currentData map[string]interface{}
-			if err := json.Unmarshal([]byte(existingData), &currentData); err != nil {
-				log.Errorf("Failed to unmarshal existing data in ConfigMap %s: %v", configMapName, err)
-				return false, err // Unrecoverable error
-			}
-
-			vmsData, ok := currentData["vms"].(map[string]interface{})
-			if !ok {
-				log.Warnf("ConfigMap %s has an invalid 'vms' structure, reinitializing", configMapName)
-				currentData["vms"] = map[string]VMStatus{vmStatus.VMName: vmStatus}
 			} else {
-				vmsData[vmStatus.VMName] = vmStatus // Update or add VM status
-			}
-
-			updatedDataJSON, err := json.Marshal(currentData)
-			if err != nil {
-				log.Errorf("Failed to marshal updated data for ConfigMap %s: %v", configMapName, err)
+				log.Warnf("Error retrieving ConfigMap %s: %v", configMapKey.Name, err)
 				return false, err
 			}
-			configMap.Data["vmStatusData"] = string(updatedDataJSON)
 		}
 
-		// Attempt to update the ConfigMap
-		if err := kubeClient.Update(context.TODO(), configMap); err != nil {
-			if apierrors.IsConflict(err) {
-				log.Warnf("Conflict updating ConfigMap %s, retrying", configMapName)
-				retryReason = err
-				return false, nil // Retry on conflicts
+		progressData := map[string]any{
+			"jobID":   jobID,
+			"jobType": jobType,
+		}
+		if existingData, ok := configMap.Data["vmStatusData"]; ok {
+			if err := json.Unmarshal([]byte(existingData), &progressData); err != nil {
+				log.Errorf("Failed to unmarshal existing data in ConfigMap %s: %v", configMapKey.Name, err)
+				return false, err
 			}
-			log.Warnf("Failed to update ConfigMap %s: %v", configMapName, err)
+		}
+
+		vmEntries, ok := progressData["vms"].(map[string]any)
+		if !ok {
+			vmEntries = map[string]any{}
+			progressData["vms"] = vmEntries
+		}
+
+		if !change(vmEntries, jobType) {
+			return true, nil
+		}
+
+		progressDataJSON, err := json.Marshal(progressData)
+		if err != nil {
+			log.Errorf("Failed to marshal updated data for ConfigMap %s: %v", configMapKey.Name, err)
 			return false, err
 		}
-		log.Infof("Updated ConfigMap %s for KubeVirt VM %s status", configMapName, jobType)
+		if configMap.Data == nil {
+			configMap.Data = map[string]string{}
+		}
+		configMap.Data["vmStatusData"] = string(progressDataJSON)
+
+		if isNewConfigMap {
+			err = kubeClient.Create(context.Background(), configMap)
+		} else {
+			err = kubeClient.Update(context.Background(), configMap)
+		}
+		if err != nil {
+			if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
+				log.Warnf("ConfigMap %s changed while it was being written, retrying", configMapKey.Name)
+				retryReason = err
+				return false, nil
+			}
+
+			log.Warnf("Failed to write ConfigMap %s: %v", configMapKey.Name, err)
+			return false, err
+		}
+
+		log.Infof("Wrote ConfigMap %s with KubeVirt VM %s status", configMapKey.Name, jobType)
 		printConfigMapData(log, configMap)
 		return true, nil
 	})
@@ -316,10 +328,7 @@ func KubeVirtVMStartOp(
 		err = retryReason
 	}
 
-	// Log final error if all retries failed
-	if err != nil {
-		log.Errorf("Error creating/updating ConfigMap %s for VM %s: %v", configMapName, vmStatus.VMName, err)
-	}
+	return err
 }
 
 // kubeVirtVMOpResult reports the backup result for the primary KubeVirt VM resource,
@@ -358,7 +367,7 @@ func KubeVirtVMOpResult(
 	// Retry loop to update the ConfigMap with the result of the backup
 	var retryReason error
 	err = wait.ExponentialBackoff(wait.Backoff{
-		Steps:    5,
+		Steps:    10,
 		Duration: configMapRetryInterval,
 		Factor:   1.5,
 		Jitter:   0.1,
@@ -479,7 +488,7 @@ func KubeVirtVMAdditionalResourceOpResult(
 	// Retry loop to update the ConfigMap with the result of the additional resource backup
 	var retryReason error
 	updateErr := wait.ExponentialBackoff(wait.Backoff{
-		Steps:    5,
+		Steps:    10,
 		Duration: configMapRetryInterval,
 		Factor:   1.5,
 		Jitter:   0.1,
@@ -593,8 +602,10 @@ func KubeVirtVMAdditionalResourceOpResult(
 	}
 }
 
-// RunningCbtVmPvcs returns the PVC names of a running, CBT enabled KubeVirt VM
-func RunningCbtVmPvcs(ctx context.Context, kubeClient kbClient.Client, namespace string) (map[string]bool, error) {
+// ListCbtVmPvcs returns the disk PVCs of the namespace's KubeVirt VMs that have CBT enabled, each with its VM's name
+// A stopped VM counts only when offlineCbtEnabled is set
+func ListCbtVmPvcs(ctx context.Context, log logrus.FieldLogger, kubeClient kbClient.Client, namespace string,
+	offlineCbtEnabled bool) (map[string]string, error) {
 	vmList := &unstructured.UnstructuredList{}
 	vmList.SetGroupVersionKind(schema.GroupVersionKind{
 		Group:   kubeVirtGroup,
@@ -604,42 +615,104 @@ func RunningCbtVmPvcs(ctx context.Context, kubeClient kbClient.Client, namespace
 
 	if err := kubeClient.List(ctx, vmList, kbClient.InNamespace(namespace)); err != nil {
 		if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
-			return map[string]bool{}, nil
+			return map[string]string{}, nil
 		}
 
+		log.Errorf("Failed to list KubeVirt VirtualMachines in namespace %s: %v", namespace, err)
 		return nil, fmt.Errorf("listing KubeVirt VirtualMachines in namespace %s: %w", namespace, err)
 	}
 
-	pvcs := make(map[string]bool)
-	for i := range vmList.Items {
-		if ready, found, _ := unstructured.NestedBool(vmList.Items[i].Object, "status", "ready"); !found || !ready {
-			continue
+	vmiNameSet := make(map[string]bool)
+	if offlineCbtEnabled {
+		vmiList := &unstructured.UnstructuredList{}
+		vmiList.SetGroupVersionKind(schema.GroupVersionKind{
+			Group:   kubeVirtGroup,
+			Version: "v1",
+			Kind:    "VirtualMachineInstanceList",
+		})
+
+		if err := kubeClient.List(ctx, vmiList, kbClient.InNamespace(namespace)); err != nil {
+			log.Errorf("Failed to list KubeVirt VirtualMachineInstances in namespace %s: %v", namespace, err)
+			return nil, fmt.Errorf("listing KubeVirt VirtualMachineInstances in namespace %s: %w", namespace, err)
 		}
 
-		if cbtState, found, _ := unstructured.NestedString(vmList.Items[i].Object, "status", "changedBlockTracking", "state"); !found || cbtState != "Enabled" {
-			continue
-		}
-
-		volumes, volumesFound, err := unstructured.NestedSlice(vmList.Items[i].Object, "spec", "template", "spec", "volumes")
-		if err != nil || !volumesFound {
-			continue
-		}
-
-		for _, v := range volumes {
-			volume, ok := v.(map[string]interface{})
-			if !ok {
-				continue
-			}
-
-			if name, found, _ := unstructured.NestedString(volume, "dataVolume", "name"); found {
-				pvcs[name] = true
-			}
-
-			if claimName, found, _ := unstructured.NestedString(volume, "persistentVolumeClaim", "claimName"); found {
-				pvcs[claimName] = true
-			}
+		for i := range vmiList.Items {
+			vmiNameSet[vmiList.Items[i].GetName()] = true
 		}
 	}
 
-	return pvcs, nil
+	pvcVmNames := make(map[string]string)
+	for i := range vmList.Items {
+		vmName := vmList.Items[i].GetName()
+
+		// A VirtualMachineInstance has the name of its VirtualMachine
+		hasVmi := vmiNameSet[vmName]
+		if !isCbtVm(vmList.Items[i].Object, offlineCbtEnabled, hasVmi) {
+			continue
+		}
+
+		for _, pvcName := range listVmDiskPvcs(vmList.Items[i].Object) {
+			pvcVmNames[pvcName] = vmName
+		}
+	}
+
+	return pvcVmNames, nil
+}
+
+// listVmDiskPvcs returns the names of the PVCs and DataVolumes a KubeVirt VM uses as disks
+func listVmDiskPvcs(vm map[string]any) []string {
+	volumes, volumesFound, err := unstructured.NestedSlice(vm, "spec", "template", "spec", "volumes")
+	if err != nil || !volumesFound {
+		return nil
+	}
+
+	var pvcNames []string
+	for _, v := range volumes {
+		volume, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+
+		if name, found, _ := unstructured.NestedString(volume, "dataVolume", "name"); found {
+			pvcNames = append(pvcNames, name)
+		}
+
+		if claimName, found, _ := unstructured.NestedString(volume, "persistentVolumeClaim", "claimName"); found {
+			pvcNames = append(pvcNames, claimName)
+		}
+	}
+
+	return pvcNames
+}
+
+// isCbtVm tells whether a KubeVirt VM's disks are backed up with CBT rather than from snapshots
+func isCbtVm(vm map[string]any, offlineCbtEnabled bool, hasVmi bool) bool {
+	if cbtState, found, _ := unstructured.NestedString(vm, "status", "changedBlockTracking", "state"); !found || cbtState != "Enabled" {
+		return false
+	}
+
+	if ready, found, _ := unstructured.NestedBool(vm, "status", "ready"); found && ready {
+		return true
+	}
+
+	// Without offline CBT, KubeVirt backs up only a running VM, so a VM that is not ready is snapshotted
+	if !offlineCbtEnabled {
+		return false
+	}
+
+	// KubeVirt backs up a VM offline only when it has no VirtualMachineInstance, a finished one included
+	if hasVmi {
+		return false
+	}
+
+	// A VM that KubeVirt restarts on its own has no VirtualMachineInstance between crash-loop restarts, yet is not stopped
+	if runStrategy, found, _ := unstructured.NestedString(vm, "spec", "runStrategy"); found {
+		isStopped := runStrategy != "Always" && runStrategy != "RerunOnFailure"
+		return isStopped
+	}
+
+	// A VM with no run strategy is started and stopped through spec.running instead
+	running, found, _ := unstructured.NestedBool(vm, "spec", "running")
+	isStopped := found && !running
+	return isStopped
 }

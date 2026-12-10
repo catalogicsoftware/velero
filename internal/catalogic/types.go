@@ -22,6 +22,7 @@ type PluginConfig struct {
 	CsiSnapshotTimeout          int
 	StorageClassBackupMethodMap map[string]string
 	KubevirtCbtEnabled          bool
+	KubevirtOfflineCbtEnabled   bool
 }
 
 const (
