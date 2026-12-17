@@ -75,14 +75,13 @@ func TestShouldSkipSnapshot(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			config := tc.config
-			withPluginConfig(t, &config)
 			pvcBuilder := builder.ForPersistentVolumeClaim("ns", "pvc").StorageClass(tc.scName)
 			if tc.annotation != "" {
 				pvcBuilder = pvcBuilder.ObjectMeta(builder.WithAnnotations("cloudcasa.io/backup-method", tc.annotation))
 			}
 			p := &pvcBackupItemAction{log: logrus.New(), crClient: velerotest.NewFakeControllerRuntimeClient(t, tc.objects...)}
 
-			skip, err := p.shouldSkipSnapshot(pvcBuilder.Result(), "pv", tc.provisioner, "backup-1")
+			skip, err := p.shouldSkipSnapshot(pvcBuilder.Result(), "pv", tc.provisioner, &config, "backup-1")
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, skip)

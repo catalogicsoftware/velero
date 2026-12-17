@@ -80,12 +80,11 @@ func TestShouldSkipSnapshotOfARunningCbtVmDisk(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			config := tc.config
-			withPluginConfig(t, &config)
 			lists := 0
 			p := &pvcBackupItemAction{log: logrus.New(), crClient: countingClient(&lists, nil, runningCbtVM("ns", "vm", "disk"))}
 			pvc := builder.ForPersistentVolumeClaim("ns", tc.pvcName).StorageClass("sc").Result()
 
-			skip, err := p.shouldSkipSnapshot(pvc, "pv", "ebs.csi.aws.com", "backup-1")
+			skip, err := p.shouldSkipSnapshot(pvc, "pv", "ebs.csi.aws.com", &config, "backup-1")
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, skip)
@@ -97,18 +96,19 @@ func TestShouldSkipSnapshotOfARunningCbtVmDisk(t *testing.T) {
 }
 
 func TestShouldSkipSnapshotFailsWhenVMsCannotBeListed(t *testing.T) {
-	withPluginConfig(t, &catalogic.PluginConfig{SnapshotWherePossible: true, KubevirtCbtEnabled: true})
+	config := catalogic.PluginConfig{SnapshotWherePossible: true, KubevirtCbtEnabled: true}
 	lists := 0
 	p := &pvcBackupItemAction{log: logrus.New(), crClient: countingClient(&lists, errors.New("connection refused"))}
 
-	_, err := p.shouldSkipSnapshot(builder.ForPersistentVolumeClaim("ns", "disk").Result(), "pv", "ebs.csi.aws.com", "backup-1")
+	_, err := p.shouldSkipSnapshot(builder.ForPersistentVolumeClaim("ns", "disk").Result(), "pv", "ebs.csi.aws.com", &config,
+		"backup-1")
 
-	require.EqualError(t, err, "error listing running CBT-enabled KubeVirt VM disks in namespace ns: "+
+	require.EqualError(t, err, "error listing CBT-enabled KubeVirt VM disks in namespace ns: "+
 		"listing KubeVirt VirtualMachines in namespace ns: connection refused")
 }
 
 // The VM disks of a namespace are listed once per job and kept for an hour.
-func TestRunningCbtVmPvcsCache(t *testing.T) {
+func TestListCbtVmPvcsCache(t *testing.T) {
 	lists := 0
 	p := &pvcBackupItemAction{log: logrus.New(), crClient: countingClient(&lists, nil,
 		runningCbtVM("ns-1", "vm-1", "disk-1"),
@@ -116,26 +116,26 @@ func TestRunningCbtVmPvcsCache(t *testing.T) {
 	)}
 	ctx := context.Background()
 
-	pvcs, err := p.runningCbtVmPvcs(ctx, "backup-1", "ns-1")
+	pvcs, err := p.listCbtVmPvcs(ctx, "backup-1", "ns-1", false)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]bool{"disk-1": true}, pvcs)
-	_, err = p.runningCbtVmPvcs(ctx, "backup-1", "ns-1")
+	assert.Equal(t, map[string]string{"disk-1": "vm-1"}, pvcs)
+	_, err = p.listCbtVmPvcs(ctx, "backup-1", "ns-1", false)
 	require.NoError(t, err)
 	assert.Equal(t, 1, lists, "the second call is served from the cache")
 
-	pvcs, err = p.runningCbtVmPvcs(ctx, "backup-1", "ns-2")
+	pvcs, err = p.listCbtVmPvcs(ctx, "backup-1", "ns-2", false)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]bool{"disk-2": true}, pvcs)
-	_, err = p.runningCbtVmPvcs(ctx, "backup-2", "ns-1")
+	assert.Equal(t, map[string]string{"disk-2": "vm-2"}, pvcs)
+	_, err = p.listCbtVmPvcs(ctx, "backup-2", "ns-1", false)
 	require.NoError(t, err)
 	assert.Equal(t, 3, lists, "each job and namespace is listed on its own")
 
 	// An entry older than an hour is listed again; other expired entries are dropped.
-	p.cbtVmPvcsCache["backup-1/ns-1"] = cbtVmPvcsCacheEntry{pvcSet: map[string]bool{"stale": true}, created: time.Now().Add(-61 * time.Minute)}
-	p.cbtVmPvcsCache["backup-1/ns-2"] = cbtVmPvcsCacheEntry{pvcSet: map[string]bool{"stale": true}, created: time.Now().Add(-2 * time.Hour)}
-	pvcs, err = p.runningCbtVmPvcs(ctx, "backup-1", "ns-1")
+	p.cbtVmPvcsCache["backup-1/ns-1"] = cbtVmPvcsCacheEntry{pvcVmNames: map[string]string{"stale": "vm"}, created: time.Now().Add(-61 * time.Minute)}
+	p.cbtVmPvcsCache["backup-1/ns-2"] = cbtVmPvcsCacheEntry{pvcVmNames: map[string]string{"stale": "vm"}, created: time.Now().Add(-2 * time.Hour)}
+	pvcs, err = p.listCbtVmPvcs(ctx, "backup-1", "ns-1", false)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]bool{"disk-1": true}, pvcs)
+	assert.Equal(t, map[string]string{"disk-1": "vm-1"}, pvcs)
 	assert.Equal(t, 4, lists)
 	assert.NotContains(t, p.cbtVmPvcsCache, "backup-1/ns-2")
 	assert.Contains(t, p.cbtVmPvcsCache, "backup-2/ns-1")
