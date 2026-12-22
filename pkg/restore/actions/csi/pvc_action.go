@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +60,8 @@ const (
 	GenerateNameRandomLength = 5
 	HarvesterhCiIoOwnedBy    = "harvesterhci.io/owned-by"
 	pvcDeleteTimeoutSeconds  = 2 * 60
+	// vgrProtectionFinalizer is set by csi-addons on a PVC that a VolumeGroupReplication replicates.
+	vgrProtectionFinalizer = "replication.storage.openshift.io/vgr-protection"
 
 	DefaultAzureFilesSleepDuration           = 10 * time.Second
 	CCAzureFilesPvcRestoreWaitTimeAnnotation = "cloudcasa-azure-files-pvc-restore-wait-sec"
@@ -754,6 +757,7 @@ func (p *pvcRestoreItemAction) isResourceExist(
 // handleExistingPvc checks if target PVC exists and deletes it if the existing resource policy is "update"
 // and the PV has a "Retain" reclaim policy because PVC can't be updated and it will be in "Lost" state after restore.
 // If PVC is attached to a pod we can't delete it.
+// A PVC replicated by a VolumeGroupReplication (vgr-protection finalizer) is not deleted either.
 func (p *pvcRestoreItemAction) handleExistingPvc(input *velero.RestoreItemActionExecuteInput, pvc *corev1api.PersistentVolumeClaim) error {
 	if input.Restore.Spec.ExistingResourcePolicy != velerov1api.PolicyTypeUpdate {
 		p.log.Info("Skipping check for existing PVC because existing resource policy is not \"update\"")
@@ -770,6 +774,12 @@ func (p *pvcRestoreItemAction) handleExistingPvc(input *velero.RestoreItemAction
 	exists, existingPvc := p.isResourceExist(*pvc, *input.Restore)
 	if !exists {
 		p.log.Infof("PVC %s/%s not found", targetNamespace, pvc.Name)
+		return nil
+	}
+
+	if slices.Contains(existingPvc.Finalizers, vgrProtectionFinalizer) {
+		p.log.Warnf("Not deleting existing PVC %s/%s because it has the %q finalizer; it is managed by a VolumeGroupReplication",
+			targetNamespace, pvc.Name, vgrProtectionFinalizer)
 		return nil
 	}
 
