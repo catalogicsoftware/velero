@@ -96,8 +96,8 @@ type pvcBackupItemAction struct {
 }
 
 type cbtVmPvcsCacheEntry struct {
-	pvcSet  map[string]bool
-	created time.Time
+	pvcVmNames map[string]string // map[pvc_name]vm_name
+	created    time.Time
 }
 
 // liveCopyDrivers is a list of drivers for which we will skip creating the snapshot and will copy data live
@@ -346,6 +346,22 @@ func (p *pvcBackupItemAction) Execute(
 	); err != nil {
 		return nil, nil, "", nil, errors.WithStack(err)
 	}
+
+	config, err := getPluginConfig(backup.Name, p.log)
+	if err != nil {
+		return nil, nil, "", nil, errors.Wrap(err, "error getting plugin config")
+	}
+
+	// CBT reads a VM disk through KubeVirt and takes no snapshot, so it is recorded before every snapshot check
+	isCbtPvc, err := p.maybeRecordCbtPvc(&pvc, backup, config)
+	if err != nil {
+		return nil, nil, "", nil, err
+	}
+
+	if isCbtPvc {
+		return item, nil, "", nil, nil
+	}
+
 	valid, item, pv, err := p.validatePVCandPV(
 		pvc,
 		item,
@@ -412,7 +428,7 @@ func (p *pvcBackupItemAction) Execute(
 
 	// CloudCasa's backup method rules decide before any snapshot, including a
 	// VolumeGroupSnapshot, is taken.
-	skip, err := p.shouldSkipSnapshot(&pvc, pv.Name, storageClass.Provisioner, backup.Name)
+	skip, err := p.shouldSkipSnapshot(&pvc, pv.Name, storageClass.Provisioner, config, backup.Name)
 	if err != nil {
 		return nil, nil, "", nil, err
 	}
@@ -1016,8 +1032,13 @@ func (p *pvcBackupItemAction) groupedPVCsNotSnapshotted(
 	driver, labelKey, group, jobID string,
 ) map[string]bool {
 	skipped := map[string]bool{}
+	config, err := getPluginConfig(jobID, p.log)
+	if err != nil {
+		return skipped
+	}
+
 	for i := range pvcs {
-		skip, err := p.shouldSkipSnapshot(&pvcs[i], pvcs[i].Spec.VolumeName, driver, jobID)
+		skip, err := p.shouldSkipSnapshot(&pvcs[i], pvcs[i].Spec.VolumeName, driver, config, jobID)
 		if err != nil || !skip {
 			continue
 		}
@@ -1430,23 +1451,17 @@ func setPVCStorageResourceRequest(
 }
 
 func (p *pvcBackupItemAction) shouldSkipSnapshot(pvc *corev1api.PersistentVolumeClaim, pvName string, provisioner string,
-	jobID string) (bool, error) {
+	config *catalogic.PluginConfig, jobID string) (bool, error) {
 
-	config, err := getPluginConfig(jobID, p.log)
+	cbtVmName, err := p.getCbtVmName(pvc, config, jobID)
 	if err != nil {
-		return false, errors.Wrap(err, "error getting plugin config")
+		return false, err
 	}
 
-	if config.KubevirtCbtEnabled {
-		cbtVmPvcs, err := p.runningCbtVmPvcs(context.TODO(), jobID, pvc.Namespace)
-		if err != nil {
-			return false, err
-		}
-		if cbtVmPvcs[pvc.Name] {
-			p.log.Infof("Skipping snapshot of PVC %s/%s because it is a running KubeVirt VM disk backed up using CBT",
-				pvc.Namespace, pvc.Name)
-			return true, nil
-		}
+	if cbtVmName != "" {
+		p.log.Infof("Skipping snapshot of PVC %s/%s because it is a KubeVirt VM disk backed up using CBT",
+			pvc.Namespace, pvc.Name)
+		return true, nil
 	}
 
 	var setBackupMethod string
@@ -1517,8 +1532,52 @@ func (p *pvcBackupItemAction) shouldSkipSnapshot(pvc *corev1api.PersistentVolume
 	return false, nil
 }
 
-// runningCbtVmPvcs returns the set of PVC names that back a disk of a running KubeVirt VM that has CBT enabled
-func (p *pvcBackupItemAction) runningCbtVmPvcs(ctx context.Context, jobID string, namespace string) (map[string]bool, error) {
+// maybeRecordCbtPvc records the PVC in its VM's entry when it backs a disk of a VM that CBT backs up, and tells whether
+// it does
+func (p *pvcBackupItemAction) maybeRecordCbtPvc(pvc *corev1api.PersistentVolumeClaim, backup *velerov1api.Backup,
+	config *catalogic.PluginConfig) (bool, error) {
+
+	vmName, err := p.getCbtVmName(pvc, config, backup.Name)
+	if err != nil {
+		return false, err
+	}
+
+	if vmName == "" {
+		return false, nil
+	}
+
+	if err := kubevirtutil.KubeVirtVMCbtPvcOp(p.log, vmName, pvc.Namespace, pvc.Name, backup, p.crClient); err != nil {
+		return false, err
+	}
+
+	p.log.Infof("Skipping snapshot of PVC %s/%s because it is a KubeVirt VM disk backed up using CBT",
+		pvc.Namespace, pvc.Name)
+	return true, nil
+}
+
+// getCbtVmName returns the name of the KubeVirt VM that CBT backs up a disk of through the PVC.
+// It returns "" when CBT backs up no VM's disk through it.
+func (p *pvcBackupItemAction) getCbtVmName(pvc *corev1api.PersistentVolumeClaim, config *catalogic.PluginConfig,
+	jobID string) (string, error) {
+
+	if !config.KubevirtCbtEnabled {
+		return "", nil
+	}
+
+	cbtPvcVmNames, err := p.listCbtVmPvcs(context.Background(), jobID, pvc.Namespace, config.KubevirtOfflineCbtEnabled)
+	if err != nil {
+		return "", err
+	}
+
+	return cbtPvcVmNames[pvc.Name], nil
+}
+
+// listCbtVmPvcs returns the disk PVCs of the namespace's KubeVirt VMs that have CBT enabled, each with its VM's name
+// A stopped VM counts only when offlineCbtEnabled is set
+// The result is kept per job and namespace for an hour
+func (p *pvcBackupItemAction) listCbtVmPvcs(ctx context.Context, jobID string, namespace string,
+	offlineCbtEnabled bool) (map[string]string, error) {
+
 	p.cbtVmPvcsCacheMutex.Lock()
 	defer p.cbtVmPvcsCacheMutex.Unlock()
 
@@ -1533,21 +1592,21 @@ func (p *pvcBackupItemAction) runningCbtVmPvcs(ctx context.Context, jobID string
 		}
 
 		if entry, found := p.cbtVmPvcsCache[cacheKey]; found {
-			return entry.pvcSet, nil
+			return entry.pvcVmNames, nil
 		}
 	} else {
 		p.cbtVmPvcsCache = make(map[string]cbtVmPvcsCacheEntry)
 	}
 
-	pvcSet, err := kubevirtutil.RunningCbtVmPvcs(ctx, p.crClient, namespace)
+	pvcVmNames, err := kubevirtutil.ListCbtVmPvcs(ctx, p.log, p.crClient, namespace, offlineCbtEnabled)
 	if err != nil {
-		return nil, errors.Wrapf(err, "error listing running CBT-enabled KubeVirt VM disks in namespace %s", namespace)
+		return nil, errors.Wrapf(err, "error listing CBT-enabled KubeVirt VM disks in namespace %s", namespace)
 	}
 
 	p.cbtVmPvcsCache[cacheKey] = cbtVmPvcsCacheEntry{
-		pvcSet:  pvcSet,
-		created: time.Now(),
+		pvcVmNames: pvcVmNames,
+		created:    time.Now(),
 	}
 
-	return pvcSet, nil
+	return pvcVmNames, nil
 }
